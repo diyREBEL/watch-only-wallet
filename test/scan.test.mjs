@@ -18,24 +18,27 @@ const D = tx({ outs: [[R[3], 20000]] }); D.vin = [{ txid: 'cc'.repeat(32), vout:
 const far = deriveAddress(parseInput(c.input), 0, 23);
 const many = [];
 for (let i = 0; i < 30; i++) { const t = tx({ outs: [[far, 1000]], height: 800100 + i }); t.vin = [{ txid: 'dd'.repeat(32), vout: i, prevout: { scriptpubkey_address: ext(5), value: 1100 } }]; many.push(t); }
-const mock = makeMock([fund, B, Cx, D, ...many], 800200);
-const api = new Api('https://mock/api', { fetchImpl: mock.fetchImpl });
-const spec = parseInput(c.input);
-const res = await scanWallet(api, spec, { gapLimit: 20 });
-eq('Saldo bestätigt', res.confirmed, 50000 + 39000 + 30000);
-eq('Saldo unbestätigt', res.pending, 20000);
-eq('Anzahl Transaktionen', res.txs.length, 4 + 30);
-eq('Erste Tx unbestätigt', [res.txs[0].confirmed, res.txs[0].net, res.txs[0].kind], [false, 20000, 'in']);
-const out = res.txs.find((t) => t.txid === Cx.txid);
-eq('Ausgang netto inkl. Gebühr', [out.net, out.fee, out.kind, out.confirmations], [-61000, 1000, 'out', 181]);
-eq('UTXOs', res.utxos.length, 3 + 30);
-eq('UTXO-Summe = Saldo', res.utxos.reduce((s, u) => s + u.value, 0), res.confirmed + res.pending);
-eq('Nächste freie Empfangsadresse', res.nextReceiveIndex, 2);
-eq('Empfangskette bis Index 43 gescannt', Math.max(...res.addresses.filter((a) => a.chain === 0).map((a) => a.index)), 43);
-eq('Wechselgeldkette bis Index 20 gescannt', Math.max(...res.addresses.filter((a) => a.chain === 1).map((a) => a.index)), 20);
-eq('Preis CHF', res.price.chf, 80000);
-eq('Pfad Adresse 23', res.addresses.find((a) => a.address === far).paths[0].full, "m/84'/0'/0'/0/23");
-console.log('     Anfragen:', mock.calls());
+for (const mode of ['esplora', 'mempool', 'electrum']) {
+  console.log(`-- Server-Variante ${mode}`);
+  const mock = makeMock([fund, B, Cx, D, ...many], 800200, mode);
+  const api = new Api('https://mock/api', { fetchImpl: mock.fetchImpl });
+  const spec = parseInput(c.input);
+  const res = await scanWallet(api, spec, { gapLimit: 20 });
+  eq('Saldo bestätigt', res.confirmed, 50000 + 39000 + 30000);
+  eq('Saldo unbestätigt', res.pending, 20000);
+  eq('Anzahl Transaktionen (inkl. Seitenabruf)', res.txs.length, 4 + 30);
+  eq('Erste Tx unbestätigt', [res.txs[0].confirmed, res.txs[0].net, res.txs[0].kind], [false, 20000, 'in']);
+  const out = res.txs.find((t) => t.txid === Cx.txid);
+  eq('Ausgang netto inkl. Gebühr', [out.net, out.fee, out.kind, out.confirmations], [-61000, 1000, 'out', 181]);
+  eq('UTXOs', res.utxos.length, 3 + 30);
+  eq('UTXO-Summe = Saldo', res.utxos.reduce((s, u) => s + u.value, 0), res.confirmed + res.pending);
+  eq('Nächste freie Empfangsadresse', res.nextReceiveIndex, 2);
+  eq('Empfangskette bis Index 43 gescannt', Math.max(...res.addresses.filter((a) => a.chain === 0).map((a) => a.index)), 43);
+  eq('Wechselgeldkette bis Index 20 gescannt', Math.max(...res.addresses.filter((a) => a.chain === 1).map((a) => a.index)), 20);
+  eq('Preis CHF', res.price.chf, 80000);
+  eq('Pfad Adresse 23', res.addresses.find((a) => a.address === far).paths[0].full, "m/84'/0'/0'/0/23");
+  console.log('     Anfragen:', mock.calls(), 'Blätter-Art:', api.pagingMode || '(nicht nötig)');
+}
 
 // --- Szenario 2: Multisig ---
 const m = v.cases.find((x) => x.name === 'wsh sortedmulti');

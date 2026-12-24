@@ -4,10 +4,11 @@ import { parseInput, deriveAddress, derivationPaths } from './core.js';
 export class ApiError extends Error {}
 
 export class Api {
-  constructor(base, { concurrency = 3, timeoutMs = 20000, fetchImpl } = {}) {
+  constructor(base, { concurrency = 3, timeoutMs = 30000, retries = 2, fetchImpl } = {}) {
     this.base = String(base || '').trim().replace(/\/+$/, '');
     this.concurrency = concurrency;
     this.timeoutMs = timeoutMs;
+    this.retries = retries;
     this.fetch = fetchImpl || ((...a) => fetch(...a));
     this.active = 0;
     this.queue = [];
@@ -36,14 +37,20 @@ export class Api {
           this.requests++;
           res = await this.fetch(this.base + path, { signal: ctrl.signal });
         } catch (e) {
-          if (attempt < 2) { await sleep(1000 * (attempt + 1)); continue; }
-          throw new ApiError(`Keine Verbindung zu ${this.base}. Ist die Adresse richtig und erlaubt der Server Anfragen aus dem Browser (CORS)?`);
+          if (attempt < this.retries) { await sleep(1000 * (attempt + 1)); continue; }
+          const err = new ApiError(`Keine Verbindung zu ${this.host()}.`);
+          err.offline = true;
+          throw err;
         } finally {
           clearTimeout(timer);
         }
         if (res.status === 429 && attempt < 5) { await sleep(2000 * 2 ** attempt); continue; }
         if (res.status >= 500 && attempt < 2) { await sleep(1500); continue; }
-        if (!res.ok) throw new ApiError(`Server-Antwort ${res.status} für ${path}`);
+        if (!res.ok) {
+          const err = new ApiError(`Server-Antwort ${res.status} für ${path}`);
+          err.status = res.status;
+          throw err;
+        }
         return as === 'text' ? (await res.text()).trim() : await res.json();
       }
     } finally {
@@ -51,22 +58,57 @@ export class Api {
     }
   }
 
+  host() {
+    try { return new URL(this.base).host; } catch { return this.base; }
+  }
+
   addressStats(addr) { return this.get(`/address/${addr}`); }
   tipHeight() { return this.get('/blocks/tip/height', 'text').then(Number); }
   prices() { return this.get('/v1/prices'); }
 
-  // Alle Transaktionen einer Adresse (Mempool + bestätigt, mit Seitenabruf)
-  async addressTxs(addr) {
-    const first = await this.get(`/address/${addr}/txs`);
-    const all = [...first];
-    let confirmed = first.filter((t) => t.status && t.status.confirmed);
-    while (confirmed.length === 25) {
-      const last = confirmed[confirmed.length - 1].txid;
-      const page = await this.get(`/address/${addr}/txs/chain/${last}`);
-      all.push(...page);
-      confirmed = page;
+  // Alle Transaktionen einer Adresse. expected = Anzahl laut Adressdaten (tx_count).
+  // Die Server blättern unterschiedlich:
+  //  - mempool.space: erste Seite bis 50 unbestätigte + 25 bestätigte, weiter mit ?after_txid=
+  //  - eigener mempool (z.B. Umbrel mit Electrum-Server): 10 pro Seite, weiter mit ?after_txid=
+  //  - Esplora (blockstream.info): weiter mit /txs/chain/:txid
+  // Die App versucht ?after_txid= und weicht auf /txs/chain aus, wenn der Server das nicht kennt.
+  async addressTxs(addr, expected = Infinity) {
+    const seen = new Map();
+    const add = (list) => {
+      let fresh = 0;
+      for (const t of list) if (!seen.has(t.txid)) { seen.set(t.txid, t); fresh++; }
+      return fresh;
+    };
+    let page = await this.get(`/address/${addr}/txs`);
+    add(page);
+    for (let guard = 0; seen.size < expected && page.length && guard < 2000; guard++) {
+      if (this.pagingMode !== 'chain') {
+        let next;
+        try {
+          next = await this.get(`/address/${addr}/txs?after_txid=${page[page.length - 1].txid}`);
+        } catch (e) {
+          if (e.status >= 400 && e.status < 500) { this.pagingMode = 'chain'; continue; }
+          throw e;
+        }
+        if (!next.length) break;                                  // keine weiteren Transaktionen
+        if (!add(next)) { this.pagingMode = 'chain'; continue; }  // Server ignoriert after_txid
+        this.pagingMode = 'after';
+        page = next;
+      } else {
+        const lastConfirmed = [...page].reverse().find((t) => t.status && t.status.confirmed);
+        if (!lastConfirmed) break;
+        let next;
+        try {
+          next = await this.get(`/address/${addr}/txs/chain/${lastConfirmed.txid}`);
+        } catch (e) {
+          if (e.status >= 400 && e.status < 500) break;
+          throw e;
+        }
+        if (!add(next)) break;
+        page = next;
+      }
     }
-    return all;
+    return [...seen.values()];
   }
 }
 
@@ -115,8 +157,9 @@ export async function scanWallet(api, spec, { gapLimit = 20, onProgress } = {}) 
   let done = 0;
   const progress = (phase) => onProgress && onProgress({ phase, done: ++done, requests: api.requests });
 
+  // Zuerst die Blockhöhe: Ist der Server nicht erreichbar, bricht die Abfrage hier gleich ab.
   const [tip, priceRes] = await Promise.all([
-    api.tipHeight().catch(() => null),
+    api.tipHeight().catch((e) => { if (e.offline) throw e; return null; }),
     api.prices().catch(() => null),
   ]);
 
@@ -130,7 +173,7 @@ export async function scanWallet(api, spec, { gapLimit = 20, onProgress } = {}) 
   // Transaktionen sammeln
   const txMap = new Map();
   await Promise.all(used.map(async (a) => {
-    const txs = await api.addressTxs(a.address);
+    const txs = await api.addressTxs(a.address, usedCount(a.stats));
     for (const t of txs) txMap.set(t.txid, t);
     progress('Transaktionen');
   }));

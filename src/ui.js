@@ -25,6 +25,7 @@ const state = {
   results: new Map(),
   errors: new Map(),
   scanning: new Map(),
+  fresh: new Set(),
   recvStep: 0,
   selectedAddr: null,
   hideUnused: false,
@@ -46,6 +47,27 @@ function save() {
     localStorage.setItem(STORE_KEY, JSON.stringify({ settings: state.settings, wallets: state.wallets }));
     return true;
   } catch { return false; }
+}
+
+// Letzter erfolgreicher Stand je Wallet, damit unterwegs (Server nicht erreichbar) etwas angezeigt wird
+const lastKey = (id) => `${STORE_KEY}.last.${id}`;
+function saveLast(id, res) {
+  try {
+    const slim = { ...res, cached: false, addresses: res.addresses.map(({ stats, paths, ...a }) => a) };
+    localStorage.setItem(lastKey(id), JSON.stringify(slim));
+  } catch { /* Speicher voll oder nicht verfügbar */ }
+}
+function loadLast(id) {
+  try {
+    const raw = localStorage.getItem(lastKey(id));
+    if (!raw) return null;
+    const r = JSON.parse(raw);
+    r.cached = true;
+    return r;
+  } catch { return null; }
+}
+function dropLast(id) {
+  try { localStorage.removeItem(lastKey(id)); } catch { /* */ }
 }
 
 function specFor(w) {
@@ -249,9 +271,11 @@ async function refresh(id) {
     res.requests = api.requests;
     res.server = serverName();
     state.results.set(id, res);
+    state.fresh.add(id);
+    saveLast(id, res);
     if (state.currentId === id) state.recvStep = 0;
   } catch (e) {
-    state.errors.set(id, e.message || String(e));
+    state.errors.set(id, { message: e.message || String(e), offline: !!e.offline });
   } finally {
     state.scanning.delete(id);
     render();
@@ -326,7 +350,11 @@ function openWallet(id) {
   state.selectedAddr = null;
   state.confirmDelete = false;
   render();
-  if (!state.results.has(id) && !state.errors.has(id)) refresh(id);
+  if (!state.results.has(id)) {
+    const last = loadLast(id);
+    if (last) state.results.set(id, last);
+  }
+  if (!state.fresh.has(id) && !state.errors.has(id)) refresh(id);
 }
 
 function mainView() {
@@ -375,6 +403,7 @@ function walletView(w) {
       h('button', { class: 'knopf klein', type: 'button', disabled: !!scan, onclick: () => refresh(w.id) }, scan ? 'Abfrage läuft' : 'Aktualisieren'),
       h('span', { id: 'scan-status', 'aria-live': 'polite' },
         scan ? `Abfrage läuft: ${scan.phase || 'Adressen'} (${scan.requests || 0} Anfragen an ${serverName()})`
+          : res && res.cached ? `Letzter gespeicherter Stand vom ${fmtDateTime(res.scannedAt)}${res.tip ? `, Block ${nf.format(res.tip)}` : ''}`
           : res ? `Stand ${new Date(res.scannedAt).toLocaleTimeString('de-CH', { hour: '2-digit', minute: '2-digit' })}${res.tip ? `, Block ${nf.format(res.tip)}` : ''}, ${res.requests} Anfragen an ${res.server}${res.price ? `, Kurs ${nf.format(Math.round(res.price.chf))} CHF/BTC` : ''}`
             : 'Noch nicht abgefragt')));
 
@@ -397,10 +426,30 @@ function walletView(w) {
   else body = infoTab(w, spec);
 
   return h('div', null, kopf,
-    err ? h('div', { class: 'meldung fehler', style: 'margin-top:16px' }, err) : null,
+    err ? (err.offline ? offlineNotice(res) : h('div', { class: 'meldung fehler', style: 'margin-top:16px' }, err.message)) : null,
     state.errors.has(w.id + ':note') ? h('div', { class: 'meldung info', style: 'margin-top:16px' }, state.errors.get(w.id + ':note'), ' ',
       h('button', { class: 'knopf klein', type: 'button', onclick: () => { state.errors.delete(w.id + ':note'); render(); } }, 'Ausblenden')) : null,
     reiter, h('section', { role: 'tabpanel', 'aria-labelledby': `tab-${state.tab}` }, body));
+}
+
+function fmtDateTime(ms) {
+  return new Date(ms).toLocaleString('de-CH', { dateStyle: 'medium', timeStyle: 'short' });
+}
+
+const isOwnServer = () => !PRESETS.some((p) => p.url === state.settings.api);
+
+// Hinweis, wenn der Server nicht antwortet (z.B. Umbrel unterwegs)
+function offlineNotice(res) {
+  const last = res ? `Angezeigt wird der letzte gespeicherte Stand vom ${fmtDateTime(res.scannedAt)}. ` : '';
+  if (isOwnServer()) {
+    return h('div', { class: 'meldung warn', style: 'margin-top:16px' },
+      h('strong', null, `Dein Server ${serverName()} ist nicht erreichbar.`), ' ',
+      'Ausserhalb deines Heimnetzes ist das normal, denn die App fragt nur deinen eigenen Server ab. ', last,
+      'Empfangsadressen funktionieren trotzdem. Bist du zu Hause, prüfe die Verbindung unter "Einstellungen".');
+  }
+  return h('div', { class: 'meldung warn', style: 'margin-top:16px' },
+    h('strong', null, `Keine Verbindung zu ${serverName()}.`), ' ', 'Prüfe die Internetverbindung. ', last,
+    'Empfangsadressen funktionieren trotzdem.');
 }
 
 function needScan(res) {
@@ -560,7 +609,8 @@ function infoTab(w, spec) {
 
 function removeWallet(id) {
   state.wallets = state.wallets.filter((w) => w.id !== id);
-  state.specs.delete(id); state.results.delete(id); state.errors.delete(id);
+  state.specs.delete(id); state.results.delete(id); state.errors.delete(id); state.fresh.delete(id);
+  dropLast(id);
   save();
   state.currentId = null;
   state.view = 'start';
@@ -700,6 +750,27 @@ function mixedContent(url) {
   return location.protocol === 'https:' && /^http:\/\//i.test(url);
 }
 
+// Hilfe zur Fehlersuche, wenn der Verbindungstest scheitert
+function connectionHelp(url, err) {
+  const testUrl = `${url}/blocks/tip/height`;
+  if (err.wrongPath || err.status) {
+    return h('div', { class: 'meldung fehler', style: 'margin-top:12px' },
+      h('strong', null, 'Der Server antwortet, aber nicht wie erwartet.'), ' ',
+      'Wahrscheinlich stimmt der Pfad nicht. Bei mempool endet die Adresse mit /api, z.B. https://…/api.');
+  }
+  return h('div', { class: 'meldung fehler', style: 'margin-top:12px' },
+    h('strong', null, `Keine Verbindung zu ${hostOf(url)}.`), ' ',
+    'Öffne zur Fehlersuche diese Testadresse im Browser: ',
+    h('a', { href: testUrl, target: '_blank', rel: 'noopener noreferrer', class: 'mono kurz' }, testUrl),
+    h('ul', { style: 'margin:8px 0 0;padding-left:20px' },
+      h('li', null, 'Erscheint eine Zahl (die Blockhöhe), sind Adresse und Zertifikat in Ordnung. Dann blockiert etwas die Anfrage aus der App (CORS). mempool selbst erlaubt sie, ein zusätzlicher Proxy davor muss die Kopfzeile Access-Control-Allow-Origin durchlassen.'),
+      h('li', null, 'Erscheint eine Zertifikatswarnung, vertraut das Gerät deiner Umbrel-CA noch nicht ganz. iPhone: Einstellungen › Allgemein › Info › Zertifikatsvertrauenseinstellungen, dort die CA einschalten.'),
+      h('li', null, 'Lädt die Seite gar nicht, stimmt die Adresse nicht, oder das Gerät ist nicht im Heimnetz.')));
+}
+function hostOf(url) {
+  try { return new URL(url).host; } catch { return url; }
+}
+
 function settingsView() {
   const s = state.settings;
   const urlIn = h('input', { type: 'url', id: 'set-url', value: s.api, spellcheck: 'false' });
@@ -714,7 +785,7 @@ function settingsView() {
         h('button', { class: 'knopf klein', type: 'button', onclick: () => { urlIn.value = p.url; } }, p.name))),
       h('label', { class: 'titel', for: 'set-url' }, 'Adresse der Schnittstelle'), urlIn,
       h('p', { class: 'hinweis' }, location.protocol === 'https:'
-        ? 'Eigener Server: Weil diese Seite über https läuft, muss auch der Server per https erreichbar sein.'
+        ? 'Eigener Server, z.B. mempool auf deinem Umbrel: die https-Adresse, unter der du mempool im Browser öffnest, mit /api am Schluss. Weil diese Seite über https läuft, muss auch der Server per https erreichbar sein.'
         : 'Beispiel eigener Node: http://umbrel.local:3006/api'),
       h('label', { class: 'titel', for: 'set-gap' }, 'Lückengrenze (Gap Limit)'), gapIn,
       h('p', { class: 'hinweis' }, 'So viele unbenutzte Adressen hintereinander werden geprüft, bevor die Suche aufhört. Üblich sind 20. Wenn eine Wallet-Software viele Adressen übersprungen hat, hier erhöhen.'),
@@ -727,19 +798,34 @@ function settingsView() {
           const changed = url.replace(/\/+$/, '') !== s.api || gap !== Number(s.gap);
           s.api = url.replace(/\/+$/, ''); s.gap = gap;
           const ok = save();
-          if (changed) { state.results.clear(); state.errors.clear(); }
+          if (changed) { state.results.clear(); state.errors.clear(); state.fresh.clear(); }
           msg.replaceChildren(h('div', { class: ok ? 'meldung info' : 'meldung warn', style: 'margin-top:12px' }, ok ? 'Einstellungen gespeichert.' : 'Gespeichert für diese Sitzung. Dieser Browser erlaubt kein dauerhaftes Speichern.'));
         } }, 'Einstellungen speichern'),
         h('button', { class: 'knopf', type: 'button', onclick: async (e) => {
           const btn = e.currentTarget;
-          if (mixedContent(urlIn.value.trim())) { msg.replaceChildren(h('div', { class: 'meldung fehler', style: 'margin-top:12px' }, MIXED_TEXT)); return; }
+          const url = urlIn.value.trim().replace(/\/+$/, '');
+          if (mixedContent(url)) { msg.replaceChildren(h('div', { class: 'meldung fehler', style: 'margin-top:12px' }, MIXED_TEXT)); return; }
           btn.disabled = true;
+          msg.replaceChildren(h('p', { class: 'hinweis' }, 'Verbindung wird getestet …'));
+          const probe = async (u) => {
+            const tip = await new Api(u, { retries: 0, timeoutMs: 10000 }).tipHeight();
+            if (!Number.isFinite(tip) || tip <= 0) { const err = new Error('Antwort ist keine Blockhöhe'); err.wrongPath = true; throw err; }
+            return tip;
+          };
           try {
-            const tip = await new Api(urlIn.value.trim()).tipHeight();
-            if (!Number.isFinite(tip)) throw new Error('Antwort ist keine Blockhöhe');
-            msg.replaceChildren(h('div', { class: 'meldung info', style: 'margin-top:12px' }, `Verbindung funktioniert, aktuelle Blockhöhe ${nf.format(tip)}.`));
+            const tip = await probe(url);
+            msg.replaceChildren(h('div', { class: 'meldung info', style: 'margin-top:12px' }, `Verbindung funktioniert, aktuelle Blockhöhe ${nf.format(tip)}. Jetzt noch "Einstellungen speichern".`));
           } catch (err) {
-            msg.replaceChildren(h('div', { class: 'meldung fehler', style: 'margin-top:12px' }, `Verbindung fehlgeschlagen: ${err.message}`));
+            // Fehlt /api am Schluss? Dann mit /api erneut versuchen
+            if (!/\/api$/.test(url) && (err.wrongPath || err.status)) {
+              try {
+                const tip = await probe(url + '/api');
+                urlIn.value = url + '/api';
+                msg.replaceChildren(h('div', { class: 'meldung info', style: 'margin-top:12px' }, `Verbindung funktioniert mit /api am Schluss, die Adresse ist ergänzt. Aktuelle Blockhöhe ${nf.format(tip)}. Jetzt noch "Einstellungen speichern".`));
+                return;
+              } catch { /* weiter unten melden */ }
+            }
+            msg.replaceChildren(connectionHelp(url, err));
           } finally { btn.disabled = false; }
         } }, 'Verbindung testen')),
       msg),
